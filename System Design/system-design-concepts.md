@@ -37,6 +37,22 @@
 28. [Bloom Filters & HyperLogLog](#28-bloom-filters--hyperloglog)
 29. [Unique ID Generation](#29-unique-id-generation)
 30. [Observability — Metrics, Logs, Traces](#30-observability--metrics-logs-traces)
+31. [API Styles — REST vs GraphQL vs gRPC vs SOAP](#31-api-styles--rest-vs-graphql-vs-grpc-vs-soap)
+32. [Pagination Strategies](#32-pagination-strategies)
+33. [Authentication & Authorization](#33-authentication--authorization)
+34. [Webhooks](#34-webhooks)
+35. [Concurrency Control — Locking & MVCC](#35-concurrency-control--locking--mvcc)
+36. [Transaction Isolation Levels](#36-transaction-isolation-levels)
+37. [Leader Election & Consensus (Raft / Paxos)](#37-leader-election--consensus-raft--paxos)
+38. [Quorum, Vector Clocks & CRDTs](#38-quorum-vector-clocks--crdts)
+39. [Gossip Protocol, Heartbeats & Failure Detection](#39-gossip-protocol-heartbeats--failure-detection)
+40. [Change Data Capture (CDC) & Outbox Pattern](#40-change-data-capture-cdc--outbox-pattern)
+41. [Materialized Views, Data Lake / Warehouse / Lakehouse, ETL vs ELT](#41-materialized-views-data-lake--warehouse--lakehouse-etl-vs-elt)
+42. [Backpressure, Bulkhead & Connection Pooling](#42-backpressure-bulkhead--connection-pooling)
+43. [Deployment Strategies & Feature Flags](#43-deployment-strategies--feature-flags)
+44. [Multi-Region, Geo-Replication & Disaster Recovery (RPO/RTO)](#44-multi-region-georeplication--disaster-recovery-rporto)
+45. [Security Essentials (TLS, Encryption, Secrets, OWASP)](#45-security-essentials-tls-encryption-secrets-owasp)
+46. [Chaos Engineering & Testing in Production](#46-chaos-engineering--testing-in-production)
 
 ---
 
@@ -1831,6 +1847,513 @@ SLI / SLO / SLA:
 
 ---
 
+## 31. API Styles — REST vs GraphQL vs gRPC vs SOAP
+
+How services expose functionality. The choice shapes coupling, performance, and developer experience.
+
+| Style | Transport | Format | Schema | Streaming | Best For |
+|---|---|---|---|---|---|
+| **REST** | HTTP/1.1+ | JSON (usually) | OpenAPI (optional) | ❌ | Public APIs, CRUD, caching |
+| **GraphQL** | HTTP POST | JSON | SDL (required) | Subscriptions | Mobile, multi-client UIs avoiding over/under‑fetch |
+| **gRPC** | HTTP/2 | Protobuf (binary) | `.proto` (required) | ✅ Bi‑directional | Service‑to‑service, low latency, polyglot |
+| **SOAP** | HTTP/SMTP | XML | WSDL (required) | ❌ | Legacy enterprise, banking, WS‑* security |
+| **WebSocket** | TCP after HTTP upgrade | Any | None | ✅ Full‑duplex | Real‑time, chat (see §26) |
+
+### REST principles
+- Resource‑oriented URIs (`/users/123/orders`).
+- HTTP verbs map to actions (GET/POST/PUT/PATCH/DELETE).
+- Stateless, cacheable, HATEOAS (rarely followed in practice).
+
+### GraphQL
+- Single endpoint `POST /graphql`. Client picks exact fields.
+- Solves **over‑fetching** (REST returns too much) and **under‑fetching** (REST needs N+1 calls).
+- ❌ Hard to cache (POST, dynamic queries), N+1 DB problem (solve with DataLoader), complex auth per field.
+
+### gRPC
+- Strongly typed via Protocol Buffers; auto‑generated clients in 10+ languages.
+- 7–10× smaller payloads than JSON; faster (HTTP/2 multiplexing).
+- ❌ Not browser‑native (needs grpc‑web), harder to debug (binary).
+
+```
+Choose REST     when: public-facing API, CRUD, browser/curl friendly
+Choose GraphQL  when: many clients (web/iOS/Android) needing different shapes
+Choose gRPC     when: internal service-to-service, latency critical
+Choose SOAP     when: you must (legacy bank/gov integration)
+```
+
+---
+
+## 32. Pagination Strategies
+
+Never return unbounded lists. Pick the right pagination for the data.
+
+### Offset / Limit (a.k.a. page number)
+```sql
+SELECT * FROM posts ORDER BY id LIMIT 20 OFFSET 1000;
+```
+- ✅ Easy, jump to any page, total count available.
+- ❌ Slow for deep pages (DB scans `OFFSET` rows then discards). At offset 1M → seconds.
+- ❌ **Skipped/duplicated rows** if data changes between pages.
+
+### Cursor / Keyset Pagination (recommended for APIs)
+```sql
+SELECT * FROM posts WHERE id < :last_id ORDER BY id DESC LIMIT 20;
+```
+- ✅ O(log N) — uses index, constant time regardless of depth.
+- ✅ Stable under inserts/deletes.
+- ❌ Can't jump to "page 87"; only next/prev.
+- Cursor is opaque base64 of `(sort_key, tiebreaker_id)`.
+
+### Seek + Token (Twitter, Stripe pattern)
+- Response includes `next_cursor` (opaque). Client passes it back.
+- Stripe: `?starting_after=ord_abc&limit=20`.
+
+### Page Number with Snapshot
+- Useful for admin tables. Store a `snapshot_ts`; pagination reads consistent snapshot.
+
+> **Rule:** Infinite scroll / feeds → **cursor**. Admin grids that need "page N of M" → offset. Never offset with deep pages.
+
+---
+
+## 33. Authentication & Authorization
+
+**AuthN** = "Who are you?" **AuthZ** = "What can you do?"
+
+### AuthN mechanisms
+
+| Mechanism | How | Pros | Cons | When |
+|---|---|---|---|---|
+| **Session cookies** | Server stores session, client gets `sessionId` cookie | Simple, easy invalidation | Server state; CSRF concerns | Traditional web apps |
+| **JWT (JSON Web Token)** | Signed token; stateless | No server state, scalable | Hard to revoke before expiry | APIs, microservices |
+| **OAuth 2.0** | Delegated access (Google, GitHub login) | Standard, user controls scope | Complex flows | "Sign in with X" |
+| **OIDC** | OAuth + identity layer | Adds AuthN to OAuth | Same complexity | SSO |
+| **API Keys** | Long-lived secret per client | Trivial to use | Hard to scope, easy to leak | Server‑to‑server, dev tools |
+| **mTLS** | Both sides present certs | Strong, no shared secret in app | Cert lifecycle ops | Service mesh, B2B |
+
+### JWT anatomy
+```
+header.payload.signature       (base64url, dot-separated)
+{ "alg": "RS256" }.{ "sub": "u_123", "exp": 1717245600, "scope": "read:orders" }.<sig>
+```
+- ✅ Stateless, verifiable on any service with public key.
+- ❌ **Cannot revoke** before `exp`. Mitigate with short TTL (5–15 min) + refresh token, or token blocklist in Redis.
+- ❌ Never store sensitive data in JWT — payload is base64, not encrypted.
+
+### OAuth 2.0 flows (pick the right one)
+| Flow | Use |
+|---|---|
+| Authorization Code + PKCE | Web/mobile/SPA apps (modern default) |
+| Client Credentials | Service‑to‑service (no user) |
+| Device Code | Smart TVs, CLI |
+| Resource Owner Password | ❌ Deprecated; never use |
+| Implicit | ❌ Deprecated; use PKCE instead |
+
+### AuthZ models
+- **RBAC** (Role‑Based) — user has roles → roles have permissions. Simple, common.
+- **ABAC** (Attribute‑Based) — policies over attributes (`user.dept == resource.dept`). Flexible, harder to audit.
+- **ReBAC** (Relationship‑Based) — Google Zanzibar model (used by Auth0 FGA, OpenFGA, SpiceDB). Best for "user X can edit doc Y because they're in team Z that has access".
+
+### Password storage
+- Never store plaintext or MD5/SHA1.
+- Use **bcrypt** (cost ≥ 12), **scrypt**, or **Argon2id** (preferred for new systems).
+- Always per‑user salt (built into above).
+
+---
+
+## 34. Webhooks
+
+The inverse of polling: the server **calls you** when an event happens.
+
+```
+You register:  POST /webhooks { url: "https://you.com/hook", events: ["payment.succeeded"] }
+Provider POSTs:  POST https://you.com/hook  { event: "payment.succeeded", ... }
+You respond:     200 OK within ~10s
+```
+
+### Production webhook design (Stripe/GitHub style)
+- **Signature header** (`X-Signature: t=...,v1=hmac_sha256(secret, ts+body)`) — verify before processing.
+- **Replay protection** — reject if `ts` older than 5 minutes.
+- **Idempotency** — provider may retry; dedupe by `event_id`.
+- **Exponential‑backoff retries** from provider (e.g., 5 attempts over 24h); after max → mark dead.
+- **Respond fast** — ACK in <1s, do work async via queue. Never run heavy work inside the webhook handler.
+- **HTTPS only**, never log full payloads (may contain PII).
+
+| Webhook vs Polling | Webhook | Polling |
+|---|---|---|
+| Latency | Near‑real‑time | = poll interval |
+| Server cost | Low (event‑driven) | Wasted requests |
+| Reliability | Needs retries + DLQ | Self‑healing |
+| Firewalls | Receiver must be public | No issue |
+
+---
+
+## 35. Concurrency Control — Locking & MVCC
+
+When two operations touch the same row, who wins?
+
+### Pessimistic Locking
+```sql
+SELECT * FROM accounts WHERE id = 1 FOR UPDATE;   -- locks the row
+UPDATE accounts SET balance = balance - 100 WHERE id = 1;
+COMMIT;
+```
+- ✅ Strong correctness; no conflicts can slip through.
+- ❌ Reduced throughput; **deadlocks** possible; long locks hurt latency.
+- Use for: high‑contention writes (inventory countdown, seat booking).
+
+### Optimistic Locking (Version / ETag)
+```sql
+UPDATE posts SET title = ?, version = version + 1
+WHERE id = ? AND version = :expected_version;
+-- 0 rows updated → another writer won → retry or 409 Conflict
+```
+- ✅ No locks; great throughput when conflicts are rare.
+- ❌ Loser must retry; bad under high contention.
+- HTTP equivalent: `If-Match: "etag"` → `412 Precondition Failed`.
+
+### MVCC (Multi‑Version Concurrency Control)
+- Each transaction sees a **snapshot** of the DB; writers create new row versions instead of blocking readers.
+- Used by **Postgres, MySQL InnoDB, Oracle, SQL Server (RCSI)**.
+- Readers **never block** writers and vice versa — huge throughput win.
+- Cost: garbage collection (Postgres `VACUUM`), bloat.
+
+### Distributed Locks
+- Single‑node mutex doesn't work across servers.
+- **Redis (Redlock)** — popular but contentious (Martin Kleppmann critique). Use for non‑critical mutual exclusion.
+- **Zookeeper / etcd / Consul** — proper consensus‑backed locks; correct, slower.
+- Always set a **lease TTL** so a crashed holder doesn't lock forever; design ops to be **idempotent** so a "lost" lock can't double‑write.
+
+---
+
+## 36. Transaction Isolation Levels
+
+What anomalies can a concurrent transaction see?
+
+| Level | Dirty Read | Non‑repeatable Read | Phantom Read | Lost Update |
+|---|---|---|---|---|
+| **Read Uncommitted** | ✅ allowed | ✅ | ✅ | ✅ |
+| **Read Committed** (default Postgres) | ❌ | ✅ | ✅ | ✅ |
+| **Repeatable Read** (default MySQL) | ❌ | ❌ | ✅ (Postgres: ❌ via MVCC) | ✅ |
+| **Serializable** | ❌ | ❌ | ❌ | ❌ |
+
+- **Dirty read:** read another tx's uncommitted data.
+- **Non‑repeatable read:** same query, different result in same tx (because someone updated).
+- **Phantom read:** same range query returns new rows (because someone inserted).
+- **Lost update:** two txs read X, both write back; one is lost.
+
+> **Rule:** default to **Read Committed**. Bump to **Serializable** for money/inventory critical sections (or use SELECT … FOR UPDATE). Use **Snapshot Isolation** (Postgres SERIALIZABLE) only where needed — it can abort transactions on conflict.
+
+---
+
+## 37. Leader Election & Consensus (Raft / Paxos)
+
+Distributed systems need a single source of truth even when nodes crash.
+
+### Why
+- Who is the primary database for writes?
+- Who runs the scheduled job?
+- Who owns a Kafka partition leader?
+
+### Raft (the practical choice — etcd, Consul, CockroachDB, TiKV)
+1. **Election:** when no leader, nodes become candidates and request votes; majority wins.
+2. **Log replication:** leader appends entries, replicates to followers; entry is committed when a quorum acks.
+3. **Safety:** at most one leader per term; once committed, log entries are never lost (durable on quorum disks).
+
+```
+Quorum: must have (N/2)+1 nodes alive
+  3 nodes  → tolerate 1 failure
+  5 nodes  → tolerate 2 failures
+  Always use ODD numbers
+```
+
+### Paxos
+- Theoretically older, famously hard to implement; foundation of Google Chubby, Spanner. In interviews say "Raft" unless asked specifically.
+
+### ZAB
+- ZooKeeper's protocol; similar idea, optimized for that workload.
+
+### Split brain
+- Two nodes both think they're leader (e.g., network partition).
+- Prevented by: requiring **quorum** for any write; fencing tokens (monotonically increasing) so an old leader's writes are rejected.
+
+---
+
+## 38. Quorum, Vector Clocks & CRDTs
+
+### Quorum reads/writes (Dynamo-style: Cassandra, DynamoDB, Riak)
+```
+N = replication factor (e.g., 3)
+W = write quorum  (acks required before write succeeds)
+R = read quorum   (replicas queried on read)
+
+If W + R > N  → strong consistency (some replica must overlap)
+If W + R <= N → eventual consistency
+
+Common: N=3, W=2, R=2 → strong + fault tolerant
+```
+
+### Vector Clocks
+- Each node tracks `(node_id → counter)`. Update on every write.
+- On read conflict, compare clocks: one dominates → keep newer; concurrent → conflict, app resolves.
+- Used by Riak, Voldemort.
+
+### Conflict Resolution
+| Strategy | How | Cost |
+|---|---|---|
+| **Last Write Wins (LWW)** | Pick newer timestamp | Simple; **data loss** on concurrent writes (Cassandra default) |
+| **App‑level merge** | Return all siblings, let app merge | Correct; complexity |
+| **CRDT** (Conflict‑free Replicated Data Type) | Math guarantees mergeability | Bounded types (counters, sets, maps); Redis CRDB, Riak DT, Yjs |
+
+CRDT examples: G‑Counter, PN‑Counter, OR‑Set, LWW‑Map. Powers Google Docs, Figma‑style collab.
+
+---
+
+## 39. Gossip Protocol, Heartbeats & Failure Detection
+
+### Heartbeats
+- Periodic "I'm alive" message from a node to a monitor.
+- After `N` missed heartbeats → mark dead. Trade‑off: short interval = fast detection, more network; long = slow detection.
+
+### Gossip Protocol (epidemic)
+- Each node periodically tells `K` random peers what it knows.
+- State propagates O(log N) rounds across N nodes.
+- Used by **Cassandra, Consul, DynamoDB, Akka cluster** for membership + failure detection.
+- ✅ No SPOF, scales to thousands of nodes.
+- ❌ Eventually consistent membership view.
+
+### Phi Accrual Failure Detector (Cassandra)
+- Instead of binary alive/dead, outputs a **suspicion level (φ)** based on heartbeat history.
+- Adaptive to network conditions.
+
+### Lease
+- Time‑bounded lock granted by a coordinator. Holder must renew before expiry.
+- Foundation of leader election and many distributed primitives.
+
+---
+
+## 40. Change Data Capture (CDC) & Outbox Pattern
+
+### CDC
+Stream every row change out of a database in order.
+
+```
+Postgres WAL → Debezium → Kafka topic `users.public.orders`
+                                ↓
+                  Search index, cache, analytics warehouse, audit log
+```
+
+- Tools: **Debezium** (Postgres/MySQL/Mongo/Oracle), AWS DMS, Maxwell, Kafka Connect.
+- Captures **inserts, updates, deletes** with before/after images.
+- Powers: search index sync, cache invalidation, data lake hydration, microservice decoupling.
+
+### Dual‑Write Problem
+> "Service writes to DB, then publishes to Kafka. What if it crashes between?"
+
+The two writes are not atomic → drift.
+
+### Transactional Outbox Pattern (the fix)
+```
+BEGIN;
+  INSERT INTO orders (...);
+  INSERT INTO outbox (event_type, payload) VALUES (...);   -- same tx
+COMMIT;
+
+A separate publisher reads from outbox → publishes to Kafka → marks as sent.
+```
+- Either both writes happen or neither (one DB transaction).
+- Publisher uses **at‑least‑once** with idempotent consumers.
+- Or: read directly from WAL with CDC, no outbox table needed.
+
+---
+
+## 41. Materialized Views, Data Lake / Warehouse / Lakehouse, ETL vs ELT
+
+### Materialized View
+- A query whose result is **stored and refreshed** (full or incremental).
+- ✅ Fast reads for expensive aggregations.
+- ❌ Stale until refresh; storage cost.
+- Postgres: `REFRESH MATERIALIZED VIEW`. Snowflake: dynamic tables. Streaming: Materialize, ksqlDB, Flink.
+
+### Data Lake / Warehouse / Lakehouse
+
+| | Data Lake | Data Warehouse | Lakehouse |
+|---|---|---|---|
+| Stores | Raw files (S3, HDFS) | Structured tables | Both |
+| Schema | On read | On write | On both |
+| Cost | Cheapest | Expensive | Mid |
+| Examples | S3 + Parquet | Snowflake, Redshift, BigQuery | Databricks, Iceberg, Delta Lake |
+| Best for | Raw + ML | BI + SQL analytics | Unified analytics |
+
+### ETL vs ELT
+- **ETL** — Extract → Transform → Load (transform *before* warehouse). Older, more rigid.
+- **ELT** — Extract → Load → Transform (load raw, transform inside warehouse with SQL/dbt). Modern, cheaper compute on demand.
+
+### OLTP vs OLAP
+- **OLTP** (transactional): row‑oriented, many small writes, ACID. Postgres, MySQL.
+- **OLAP** (analytical): column‑oriented, massive scans, batch. Snowflake, BigQuery, ClickHouse, DuckDB.
+
+---
+
+## 42. Backpressure, Bulkhead & Connection Pooling
+
+### Backpressure
+When a downstream is slower than the upstream, signal **slow down** instead of buffering forever.
+- TCP itself implements backpressure via receive window.
+- Reactive Streams (Project Reactor, RxJava), gRPC streaming.
+- In queues: bounded queues + reject‑oldest / reject‑new / block producer.
+- Without backpressure → OOM, cascading failure.
+
+### Bulkhead Pattern
+Isolate resources so a failure in one part doesn't sink the whole ship.
+- Separate **thread pools** per downstream (so a slow Twilio doesn't drain the pool used by the DB).
+- Separate connection pools per dependency.
+- In K8s: separate node pools per workload class.
+
+### Connection Pool
+- Reusing TCP/DB connections is essential — each new Postgres connection costs ~10ms + ~10MB.
+- Pool size rule of thumb (DBs): `pool_size = ((cores * 2) + effective_spindle_count)` — usually 10–30 per app instance. Going higher hurts.
+- Use **PgBouncer**/RDS Proxy in front of Postgres for thousands of clients.
+- Always set `connect_timeout`, `idle_timeout`, `max_lifetime`.
+
+---
+
+## 43. Deployment Strategies & Feature Flags
+
+### Strategies
+
+| Strategy | How | Risk | Rollback |
+|---|---|---|---|
+| **Recreate** | Stop v1, start v2 | High — downtime | Re‑deploy v1 |
+| **Rolling** | Replace pods batch by batch | Low | Roll back batches |
+| **Blue/Green** | Run v1 (blue) + v2 (green) in parallel; flip LB | Low; needs 2× capacity | Flip LB back |
+| **Canary** | Send X% traffic to v2, watch metrics, ramp up | Lowest | Reduce to 0% |
+| **Shadow** | Mirror prod traffic to v2 without serving response | Zero user impact | N/A |
+
+### Feature Flags
+Decouple **deploy** from **release**.
+```python
+if flags.is_enabled("new_checkout", user_id=u):
+    return new_checkout()
+return old_checkout()
+```
+- Roll out by % of users, by region, by plan, by user id list.
+- Kill switch for fast incidents (turn off broken feature in seconds).
+- Tools: LaunchDarkly, Unleash, Split, ConfigCat, OpenFeature.
+- Risks: flag debt — add a sunset date to every flag.
+
+### Trunk‑Based Development
+- Short‑lived branches, merge to main multiple times/day, behind feature flags.
+- Pairs naturally with canary + flags for safe continuous delivery.
+
+---
+
+## 44. Multi-Region, Geo‑Replication & Disaster Recovery (RPO/RTO)
+
+### Why multi‑region
+- **Latency** — serve users near them.
+- **Disaster recovery** — survive a full region outage.
+- **Compliance** — data residency (EU data in EU).
+
+### Topologies
+| | Description | Trade‑off |
+|---|---|---|
+| **Active‑passive** | One region serves, other on standby | Simpler; underused capacity; failover lag |
+| **Active‑active** | All regions serve; data replicated both ways | Conflict resolution; very low latency |
+| **Read‑local, write‑global** | Reads near user, writes go to home region | Common compromise (e.g., Aurora Global) |
+
+### Data replication
+- Sync replication across regions = **high latency** (~80ms NYC↔Frankfurt).
+- Async = **data loss window** on failure.
+- Use **CRDTs** or **conflict‑free schemas** for active‑active writes (e.g., DynamoDB Global Tables use LWW).
+
+### RPO and RTO
+- **RPO (Recovery Point Objective)** — how much data you can afford to lose. Async replica with 5s lag → RPO ≈ 5s.
+- **RTO (Recovery Time Objective)** — how long to restore service. Hot standby → seconds. Restore from S3 backup → hours.
+
+```
+Banking:     RPO = 0,   RTO < 1 min     → sync replica, automated failover
+SaaS app:    RPO < 5m,  RTO < 30 min    → async replica, scripted failover
+Blog:        RPO < 24h, RTO < 4h        → nightly backup, manual restore
+```
+
+### Backup tiers
+- **Snapshots** (point‑in‑time) — RDS/EBS automatic.
+- **Point‑in‑Time Recovery (PITR)** via WAL/binlog.
+- **Cross‑region copy** for region loss.
+- **Immutable / air‑gapped** for ransomware (S3 Object Lock, Glacier Vault Lock).
+- **Test restores quarterly** — a backup you've never restored is not a backup.
+
+---
+
+## 45. Security Essentials (TLS, Encryption, Secrets, OWASP)
+
+### TLS / HTTPS
+- TLS 1.2+ everywhere; disable 1.0/1.1/SSLv3.
+- HSTS header: `Strict-Transport-Security: max-age=31536000; includeSubDomains; preload`.
+- mTLS for service‑to‑service inside the mesh.
+- Automate cert rotation: **Let's Encrypt / ACM / cert‑manager**.
+
+### Encryption
+- **In transit** — TLS.
+- **At rest** — disk encryption (LUKS/EBS), DB‑level (Postgres pgcrypto/TDE).
+- **Application‑level (envelope encryption)** for PII / cards — DEK encrypts data, KEK encrypts DEK (AWS KMS, GCP KMS, HashiCorp Vault Transit).
+
+### Secrets management
+- **Never** commit secrets to git (use `git-secrets`, `gitleaks` in CI).
+- Use **Vault / AWS Secrets Manager / Doppler / 1Password**; inject at runtime via env or sidecar.
+- Rotate regularly; short‑lived dynamic creds (IAM Roles, Vault dynamic DB creds) > long‑lived secrets.
+
+### OWASP Top 10 (must know)
+1. **Broken Access Control** — IDOR (`/orders/123` reachable by anyone). Always check ownership server‑side.
+2. **Cryptographic Failures** — weak ciphers, plaintext PII, MD5 for passwords.
+3. **Injection** — SQL/NoSQL/LDAP/Command. Use **parameterized queries**, never string‑concat user input.
+4. **Insecure Design** — missing rate limits, missing 2FA on sensitive flows.
+5. **Security Misconfiguration** — default creds, debug endpoints exposed, verbose errors.
+6. **Vulnerable Components** — outdated libraries; use Dependabot, Snyk, Trivy.
+7. **Auth Failures** — predictable session IDs, no MFA, password stuffing.
+8. **Software & Data Integrity** — unsigned updates, supply chain (Log4Shell, SolarWinds).
+9. **Logging & Monitoring Failures** — can't detect a breach you don't log.
+10. **SSRF** — server makes request to attacker‑controlled URL → reaches internal AWS metadata (`169.254.169.254`). Block, allow‑list, use IMDSv2.
+
+### Defense in depth
+WAF → CDN → API Gateway → mTLS → Service auth → Row‑level auth → DB encryption → audit logs.
+
+---
+
+## 46. Chaos Engineering & Testing in Production
+
+You don't know your system until you break it on purpose.
+
+### Principles (from Netflix)
+1. Hypothesize about steady state.
+2. Vary real‑world events: kill a node, add latency, drop packets, fill disk.
+3. Run in production (with safety) — staging never matches prod.
+4. Minimize blast radius — start with one host, one region.
+
+### Tools
+- **Chaos Monkey / Simian Army** (Netflix) — random instance kills.
+- **Gremlin** — managed chaos platform.
+- **Litmus, Chaos Mesh** — K8s‑native.
+- **AWS Fault Injection Service**.
+
+### Game days
+- Scheduled exercises where the team simulates a real incident (DB down, region loss).
+- Test runbooks, paging, communication, recovery.
+
+### Production testing techniques
+- **Canary** (see §43).
+- **Shadow traffic** — replicate prod traffic to a new version without serving the response.
+- **Feature flag rollout to 1% → 10% → 100%** with kill switch.
+- **Load tests** with realistic traffic shapes (k6, Locust, Gatling).
+- **Synthetic monitoring** — bots run real user flows every minute and page on failure.
+
+### Postmortems
+- **Blameless** — focus on systems, not people.
+- Five whys, contributing factors, action items with owners + due dates.
+- Share publicly within the org so others learn.
+
+---
+
 ## Quick Concept Reference
 
 ```
@@ -1856,6 +2379,41 @@ CQRS:          Different read/write scaling needs
 Event Sourcing: Full audit trail required, replay capability
 Circuit Breaker: Prevent cascade failures
 Consistent Hash: Distributed cache, minimize resharding cost
+
+REST:          Public CRUD APIs, browser-friendly, cacheable
+GraphQL:       Many clients, avoid over/under-fetch
+gRPC:          Internal service-to-service, low latency, streaming
+Cursor paging: Feeds, deep pagination (never offset for deep pages)
+JWT:           Stateless auth, short TTL + refresh token
+OAuth2/OIDC:   3rd-party "Sign in with X", SSO
+mTLS:          Service-to-service zero-trust auth
+Webhooks:      Event-driven integration; sign + verify + idempotent + retry
+Optimistic Lock: Low contention writes (ETag, version)
+Pessimistic Lock: High contention (FOR UPDATE), risk of deadlock
+MVCC:          Readers don't block writers (Postgres, MySQL InnoDB)
+Serializable:  Money / inventory critical sections only
+Raft:          Distributed consensus (etcd, Consul, CockroachDB)
+Quorum (W+R>N): Tunable consistency in Dynamo-style stores
+CRDT:          Concurrent edits that merge mathematically (Figma, Yjs)
+Gossip:        Scalable membership/failure detection (Cassandra)
+CDC:           Stream DB changes downstream (Debezium → Kafka)
+Outbox Pattern: Fix dual-write between DB and message bus
+Materialized View: Pre-computed expensive aggregations
+Data Lake:     Raw S3 + Parquet for ML
+Data Warehouse: Snowflake/BigQuery for BI
+ETL vs ELT:    Modern = ELT (load raw, transform with SQL/dbt)
+Backpressure:  Bounded queues; reject or block when full
+Bulkhead:      Isolate thread/connection pools per dependency
+Connection Pool: 10-30 DB conns/app; PgBouncer for high client count
+Canary:        Ship to 1% → ramp; rollback fast
+Blue/Green:    Two parallel stacks; flip LB
+Feature Flag:  Decouple deploy from release; instant kill switch
+Active-Active: Multi-region writes, needs conflict resolution
+RPO / RTO:     Data loss tolerance / restore time → choose DR strategy
+TLS 1.2+ HSTS: Baseline transport security
+Envelope Enc:  DEK + KMS-managed KEK for PII/cards
+OWASP Top 10:  Inj, IDOR, AuthN/AuthZ, SSRF, misconfig — memorize
+Chaos Eng:     Break in prod (safely) to verify resilience
 ```
 
 ---
